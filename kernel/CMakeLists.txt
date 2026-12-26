@@ -32,7 +32,7 @@ if(ANDROID)
   target_compile_options(pntgpu PRIVATE --target=aarch64-linux-android33
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
   target_link_options(pntgpu PRIVATE --target=aarch64-linux-android33 -static-libstdc++)
-  target_link_libraries(pntgpu PRIVATE vulkan)
+  target_link_libraries(pntgpu PRIVATE vulkan android)
   # The process with the phone's audio.
   add_executable(pntsound ../driver/sound/main.cpp)
   target_compile_options(pntsound PRIVATE -Wall -Wextra)

@@ -7,15 +7,19 @@
 //
 // `pntgpu --probe` only finds out whether the driver has what this takes, and draws a little to be sure. It prints
 // what it is, and in the end "ok" or "no" and the reason; a driver that crashes ends it before that.
+#include <android/hardware_buffer.h>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#include <vulkan/vulkan_android.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +39,7 @@
 #include <vector>
 
 #include "../common/protocol.hpp"
+#include "bc.hpp"
 #include "bptc.hpp"
 #include "dxbc.hpp"
 #include "formats.hpp"
@@ -92,11 +97,12 @@ VkPhysicalDeviceMemoryProperties g_memory;
 bool g_custom_border = false, g_stream_queries = false;
 VkPhysicalDeviceProperties g_props;
 PFN_vkGetMemoryFdKHR p_fd;
+PFN_vkGetAndroidHardwareBufferPropertiesANDROID p_ahb_props;
 PFN_vkCmdBindTransformFeedbackBuffersEXT p_bind_xfb;
 PFN_vkCmdBeginTransformFeedbackEXT p_begin_xfb;
 PFN_vkCmdEndTransformFeedbackEXT p_end_xfb;
 PFN_vkCmdDrawIndirectByteCountEXT p_draw_xfb;
-bool g_divisor = false, g_null = false;
+bool g_divisor = false, g_divisor_nonzero = false, g_null = false, g_xfb_draw = false;
 
 u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid = 0) {
     for (int pass = 0; pass < 2; ++pass)
@@ -141,6 +147,7 @@ void init_device() {
         return false;
     };
     want("VK_KHR_external_memory_fd");
+    bool has_ahb = want("VK_ANDROID_external_memory_android_hardware_buffer");
     if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
@@ -155,7 +162,10 @@ void init_device() {
     bool has_xfb = want("VK_EXT_transform_feedback");
     if (has_xfb) chain(xfb);
     if (want("VK_EXT_robustness2")) chain(robust);
-    if (want("VK_EXT_vertex_attribute_divisor")) chain(divisor);
+    bool has_divisor = want("VK_KHR_vertex_attribute_divisor");
+    bool has_divisor_ext = false;
+    if (!has_divisor) has_divisor_ext = want("VK_EXT_vertex_attribute_divisor");
+    if (has_divisor || has_divisor_ext) chain(divisor);
     if (want("VK_KHR_maintenance5")) chain(m5);
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (want("VK_EXT_custom_border_color")) chain(border);
@@ -165,12 +175,20 @@ void init_device() {
         VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &xp};
         vkGetPhysicalDeviceProperties2(g_physical, &pp);
         g_stream_queries = xp.transformFeedbackQueries;
+        g_xfb_draw = xp.transformFeedbackDraw;
+        if (g_verbose) log("[gpu] transform feedback: queries %u, draw %u, buffers %u, streams %u, stride %u", xp.transformFeedbackQueries, xp.transformFeedbackDraw, xp.maxTransformFeedbackBuffers, xp.maxTransformFeedbackStreams, xp.maxTransformFeedbackBufferDataStride);
+    }
+    if (has_divisor) {
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+        vkGetPhysicalDeviceProperties2(g_physical, &pp);
+        g_divisor_nonzero = dp.supportsNonZeroFirstInstance;
+        if (g_verbose) log("[gpu] vertex divisor: max %u, nonzero first instance %u", dp.maxVertexAttribDivisor, dp.supportsNonZeroFirstInstance);
     }
     g_custom_border = border.customBorderColors && border.customBorderColorWithoutFormat;
     g_divisor = divisor.vertexAttributeInstanceRateDivisor;
     g_null = robust.nullDescriptor;
     if (g_probe && !v13.dynamicRendering) die("no dynamic rendering");
-    if (g_probe && !g_null) die("no null descriptors");
     if (!v13.dynamicRendering || !g_null) log("[gpu] dynamic rendering %u, null descriptors %u", v13.dynamicRendering, g_null);
     f.features.robustBufferAccess = VK_FALSE;  // the arenas are the process's own memory
     robust.robustBufferAccess2 = VK_FALSE;
@@ -188,16 +206,19 @@ void init_device() {
     vkGetDeviceQueue(g_dev, 0, 0, &g_queue);
     auto proc = [&](auto& p, const char* name) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(vkGetDeviceProcAddr(g_dev, name)); };
     proc(p_fd, "vkGetMemoryFdKHR");
+    if (has_ahb) proc(p_ahb_props, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    if (!p_fd && !p_ahb_props) die("no vkGetMemoryFdKHR");
     if (has_xfb && xfb.transformFeedback) {
         proc(p_bind_xfb, "vkCmdBindTransformFeedbackBuffersEXT");
         proc(p_begin_xfb, "vkCmdBeginTransformFeedbackEXT");
         proc(p_end_xfb, "vkCmdEndTransformFeedbackEXT");
         proc(p_draw_xfb, "vkCmdDrawIndirectByteCountEXT");
     }
-    if (!p_fd) die("no vkGetMemoryFdKHR");
 
-    VkFormatProperties bc7;
+    VkFormatProperties bc1, bc7;
+    vkGetPhysicalDeviceFormatProperties(g_physical, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, &bc1);
     vkGetPhysicalDeviceFormatProperties(g_physical, VK_FORMAT_BC7_UNORM_BLOCK, &bc7);
+    g_decode_bc = !(bc1.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     g_decode_bptc = !(bc7.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     for (u32 i = 1; i < 132; ++i) {
         Format x = format_of(i);
@@ -230,16 +251,73 @@ struct Arena {
     u8* map;
     u64 size;
     bool cached;
+    AHardwareBuffer* ahb = nullptr;
 };
 std::mutex g_arena_mu;
 Arena g_arenas[1024];
 std::atomic<u32> g_arena_count{0};
+
+extern "C" const void* AHardwareBuffer_getNativeHandle(const AHardwareBuffer*);
+struct NativeHandle {
+    int version, num_fds, num_ints;
+    int data[128];
+};
+
+// A handle for the kernel to map: the largest dmabuf inside an Android hardware buffer.
+int dmabuf_of(AHardwareBuffer* ahb, u64 size) {
+    auto* h = static_cast<const NativeHandle*>(AHardwareBuffer_getNativeHandle(ahb));
+    if (!h || h->num_fds <= 0 || h->num_fds > 64) return -1;
+    int best = -1;
+    off_t best_size = 0;
+    for (int i = 0; i < h->num_fds; ++i) {
+        int fd = h->data[i];
+        struct stat st {};
+        if (fstat(fd, &st) == 0 && st.st_size > best_size) best = fd, best_size = st.st_size;
+    }
+    if (best < 0 || off_t(size) > best_size) return -1;
+    return fcntl(best, F_DUPFD_CLOEXEC, 0);
+}
 
 int make_arena(const ArenaRequest& q) {
     constexpr auto kFd = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     Arena a{};
     a.size = q.size;
     a.cached = q.kind == Readback;
+    if (p_ahb_props && q.size <= 0xFFFFFFFFull) {
+        AHardwareBuffer_Desc d{};
+        d.width = u32(q.size), d.height = 1, d.layers = 1;
+        d.format = AHARDWAREBUFFER_FORMAT_BLOB;
+        d.usage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY | AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
+                  AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+        if (AHardwareBuffer_allocate(&d, &a.ahb) != 0) return -1;
+        VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+        VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &xb, 0, q.size, 0x1FF};
+        if (p_begin_xfb) bc.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
+        if (vkCreateBuffer(g_dev, &bc, nullptr, &a.buffer)) { AHardwareBuffer_release(a.ahb); return -1; }
+        VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+        p_ahb_props(g_dev, a.ahb, &props);
+        VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr, a.ahb};
+        VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &imp};
+        ded.buffer = a.buffer;
+        u32 t = memory_type(props.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        a.cached = !(g_memory.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ded, props.allocationSize, t};
+        if (vkAllocateMemory(g_dev, &ma, nullptr, &a.memory) || vkBindBufferMemory(g_dev, a.buffer, a.memory, 0) ||
+            vkMapMemory(g_dev, a.memory, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&a.map))) {
+            vkDestroyBuffer(g_dev, a.buffer, nullptr);
+            AHardwareBuffer_release(a.ahb);
+            return -1;
+        }
+        int fd = dmabuf_of(a.ahb, q.size);
+        if (fd < 0) return -1;
+        std::lock_guard lk(g_arena_mu);
+        u32 n = g_arena_count;
+        if (n >= std::size(g_arenas) - 1) { close(fd); return -1; }
+        g_arenas[n + 1] = a;  // number 0 is none
+        g_arena_count = n + 1;
+        return fd;
+    }
     VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, kFd};
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &xb, 0, q.size, 0x1FF};
     if (p_begin_xfb) bc.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
@@ -1314,6 +1392,15 @@ void set_state() {
 
 VkBuffer g_zeros;  // reads as nought
 
+// Per-instance buffers prepared for a draw when the GPU has no vertex attribute divisor:
+// the source buffer is expanded so one instance per element is what the hardware expects.
+struct RemappedBinding {
+    u32 slot;
+    VkBuffer buffer;
+    VkDeviceSize offset, stride;
+};
+std::vector<RemappedBinding> g_remapped;
+
 void set_vertices() {
     auto& x = *g_ctx;
     VkBuffer b[33];
@@ -1325,13 +1412,120 @@ void set_vertices() {
             Buffer* q = g_buffers.get(v.buffer);
             b[n] = q ? g_arenas[q->at.arena].buffer : g_zeros;
             o[n] = q ? q->at.offset + v.offset : 0;
-            stride[n++] = q ? v.stride : 0;
+            stride[n] = q ? v.stride : 0;
+            for (auto& r : g_remapped)
+                if (r.slot == slot) {
+                    b[n] = r.buffer, o[n] = r.offset, stride[n] = r.stride;
+                    break;
+                }
+            ++n;
         }
     if (n < g_props.limits.maxVertexInputBindings) b[n] = g_zeros, o[n] = stride[n] = 0, ++n;  // what a shader reads that the layout does not have
     vkCmdBindVertexBuffers2(g_cmd, 0, n, b, o, nullptr, stride);
     if (Buffer* q = g_buffers.get(x.index))
         vkCmdBindIndexBuffer(g_cmd, g_arenas[q->at.arena].buffer, q->at.offset + x.index_offset, x.index_format == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     g_rec.vertices = false;
+}
+
+bool needs_divisor_remap(const InputLayout* l, u32 first_instance) {
+    if (!l) return false;
+    bool any = false, slow = false;
+    for (auto& e : l->elements)
+        if (e.per_instance) {
+            any = true;
+            if (e.step > 1) slow = true;
+        }
+    if (!g_divisor) return slow;
+    return !g_divisor_nonzero && first_instance != 0 && any;
+}
+
+// Direct3D fetches a per-instance element at firstInstance + floor(instance / step). Vulkan's
+// base divisor of one cannot express step > 1, and Mali has no VK_EXT_vertex_attribute_divisor,
+// so expand the instance data into a temporary buffer and draw from instance zero.
+bool prepare_divisor_remap(u32 first_instance, u32 instances) {
+    g_remapped.clear();
+    auto* l = g_layouts.get(g_ctx->layout);
+    if (!l || !instances || !needs_divisor_remap(l, first_instance)) return false;
+    struct Part {
+        u32 slot, step, stride;
+        Buffer* source;
+        u32 base_offset;
+        VkDeviceSize dst;
+    };
+    std::vector<Part> parts;
+    VkDeviceSize total = 0;
+    for (u32 slot : l->slots) {
+        bool per = false;
+        u32 step = 1;
+        for (auto& e : l->elements)
+            if (e.slot == slot && e.per_instance) {
+                per = true;
+                step = e.step ? e.step : 1;
+                break;
+            }
+        if (!per) continue;
+        auto& v = g_ctx->vertex[slot & 31];
+        Buffer* q = g_buffers.get(v.buffer);
+        if (!q || !v.stride) continue;  // nil buffer or stride zero: the source binding already reads the same for every instance
+        total = (total + 15) & ~VkDeviceSize(15);
+        parts.push_back({slot, step, v.stride, q, v.offset, total});
+        total += VkDeviceSize(instances) * v.stride;
+    }
+    if (parts.empty()) return false;
+    total = (total + 15) & ~VkDeviceSize(15);
+    if (total < 4) total = 4;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer out;
+    VK(vkCreateBuffer(g_dev, &bi, nullptr, &out));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(g_dev, out, &req);
+    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    VkDeviceMemory mem;
+    VK(vkAllocateMemory(g_dev, &ma, nullptr, &mem));
+    VK(vkBindBufferMemory(g_dev, out, mem, 0));
+    later([out, mem] {
+        vkDestroyBuffer(g_dev, out, nullptr);
+        vkFreeMemory(g_dev, mem, nullptr);
+    });
+    struct Job {
+        VkBuffer source;
+        std::vector<VkBufferCopy> copies;
+    };
+    std::vector<Job> jobs;
+    bool zero = false;
+    for (auto& p : parts) {
+        Job job{g_arenas[p.source->at.arena].buffer, {}};
+        for (u32 j = 0; j < instances; ++j) {
+            u64 index = u64(first_instance) + j / p.step;
+            u64 within = u64(p.base_offset) + index * p.stride;
+            u64 available = within < p.source->size ? std::min<u64>(p.stride, p.source->size - within) : 0;
+            u64 src = u64(p.source->at.offset) + within;
+            u64 dst = p.dst + u64(j) * p.stride;
+            u64 bytes = available & ~3ull;
+            if ((src & 3) || (dst & 3)) bytes = 0;
+            if (bytes) job.copies.push_back({src, dst, bytes});
+            if (bytes < p.stride) zero = true;
+        }
+        jobs.push_back(std::move(job));
+    }
+    outside();
+    if (zero) vkCmdFillBuffer(g_cmd, out, 0, total, 0);
+    if (zero) {
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+    }
+    for (auto& job : jobs)
+        if (!job.copies.empty()) vkCmdCopyBuffer(g_cmd, job.source, out, u32(job.copies.size()), job.copies.data());
+    g_dirty = true;
+    for (auto& p : parts) g_remapped.push_back({p.slot, out, p.dst, p.stride});
+    g_rec.vertices = true;
+    return true;
+}
+
+void clear_divisor_remap(bool active) {
+    if (!active) return;
+    g_remapped.clear();
+    g_rec.vertices = true;
 }
 
 bool g_streaming = false;
@@ -1433,6 +1627,32 @@ void split_queries() {
         if (s) vkCmdEndQuery(g_cmd, g_pools[s->pool], s->at), s = nullptr;
 }
 
+// DrawAuto without transformFeedbackDraw: finish what is recorded, wait, and read the byte counter.
+u32 finish_and_read_counter(const Place& at) {
+    flush_clears();
+    end_rendering();
+    split_queries();
+    barrier();
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(g_cmd));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_cmd;
+    if (VkResult r = vkQueueSubmit(g_queue, 1, &si, g_now->fence)) die("vkQueueSubmit", r);
+    if (VkResult r = vkWaitForFences(g_dev, 1, &g_now->fence, VK_TRUE, ~0ull)) die("the GPU has stopped", r);
+    VK(vkResetFences(g_dev, 1, &g_now->fence));
+    VK(vkResetCommandPool(g_dev, g_now->pool, 0));
+    for (auto p : g_now->pools) VK(vkResetDescriptorPool(g_dev, p, 0));
+    g_now->pool_at = 0;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK(vkBeginCommandBuffer(g_cmd, &bi));
+    g_dirty = false;
+    touch_all();
+    sync_range(at, 4, false);
+    return *reinterpret_cast<const volatile u32*>(g_arenas[at.arena].map + at.offset);
+}
+
 void flush(u32 serial) {
     flush_clears();
     end_rendering();
@@ -1492,7 +1712,10 @@ std::pair<VkBuffer, void*> scratch(u64 size) {
 }
 
 void upload_decoded(const TransferCmd& k, const Image& im) {
-    u32 texel = im.format.decode == 7 ? 4 : 8, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
+    u8 decode = im.format.decode;
+    bool half = decode == DecodeBC6H;
+    u32 texel = half ? 8 : 4, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
+    u32 block = im.format.bytes;
     auto [buffer, p] = scratch(u64(row) * bh * 4 * k.d);
     auto* to = static_cast<u8*>(p);
     std::vector<u8> line(k.row_pitch);
@@ -1502,10 +1725,15 @@ void upload_decoded(const TransferCmd& k, const Image& im) {
             for (u32 x = 0; x < bw; ++x) {
                 u8 a[16][4];
                 u16 h[16][4];
-                if (texel == 4) bptc::decode_bc7(&line[x * 16], a);
-                else bptc::decode_bc6h(&line[x * 16], im.is.format == 96, h);
+                const u8* src = &line[x * block];
+                if (decode == DecodeBC7) bptc::decode_bc7(src, a);
+                else if (decode == DecodeBC6H) bptc::decode_bc6h(src, im.is.format == 96, h);
+                else {
+                    int kind = decode <= DecodeBC3 ? decode : decode <= DecodeBC4S ? 4 : 5;
+                    bc::decode(kind, decode == DecodeBC4S || decode == DecodeBC5S, src, a);
+                }
                 for (u32 i = 0; i < 4; ++i)
-                    memcpy(to + (u64(z) * bh * 4 + y * 4 + i) * row + x * 4 * texel, texel == 4 ? static_cast<void*>(a[i * 4]) : h[i * 4], 4 * texel);
+                    memcpy(to + (u64(z) * bh * 4 + y * 4 + i) * row + x * 4 * texel, half ? static_cast<void*>(h[i * 4]) : static_cast<void*>(a[i * 4]), 4 * texel);
             }
         }
     VkBufferImageCopy r{};
@@ -1997,12 +2225,16 @@ void run(const Command* c) {
 
     case Op::Draw: {
         auto& k = as<DrawCmd>(c);
-        if (before_draw()) vkCmdDraw(g_cmd, k.count, k.instances, k.start, k.first_instance), after_draw();
+        bool remapped = prepare_divisor_remap(k.first_instance, k.instances);
+        if (before_draw()) vkCmdDraw(g_cmd, k.count, k.instances, k.start, remapped ? 0 : k.first_instance), after_draw();
+        clear_divisor_remap(remapped);
         break;
     }
     case Op::DrawIndexed: {
         auto& k = as<DrawCmd>(c);
-        if (x.index && before_draw()) vkCmdDrawIndexed(g_cmd, k.count, k.instances, k.start, k.base, k.first_instance), after_draw();
+        bool remapped = prepare_divisor_remap(k.first_instance, k.instances);
+        if (x.index && before_draw()) vkCmdDrawIndexed(g_cmd, k.count, k.instances, k.start, k.base, remapped ? 0 : k.first_instance), after_draw();
+        clear_divisor_remap(remapped);
         break;
     }
     case Op::DrawIndirect: {
@@ -2019,7 +2251,23 @@ void run(const Command* c) {
     case Op::DrawAuto: {
         auto& k = as<CopyCountCmd>(c);  // the counter, the vertices' stride, and where they start
         end_rendering();
-        if (p_draw_xfb && before_draw()) p_draw_xfb(g_cmd, 1, 0, g_arenas[k.counter.arena].buffer, k.counter.offset, k.to, std::max(1u, k.offset)), after_draw();
+        if (!k.counter.arena) break;
+        u32 count = 0;
+        VkBuffer counter_buffer = {};
+        u32 counter_offset = 0, counter_base = 0, stride = std::max(1u, k.offset);
+        if (g_xfb_draw && p_draw_xfb) {
+            counter_buffer = g_arenas[k.counter.arena].buffer, counter_offset = k.counter.offset, counter_base = k.to;
+        } else {
+            u32 bytes = finish_and_read_counter(k.counter);
+            count = bytes > k.to ? (bytes - k.to) / stride : 0;
+        }
+        bool remapped = count ? prepare_divisor_remap(0, 1) : false;
+        if (before_draw()) {
+            if (counter_buffer) p_draw_xfb(g_cmd, 1, 0, counter_buffer, counter_offset, counter_base, stride);
+            else if (count) vkCmdDraw(g_cmd, count, 1, 0, 0);
+            after_draw();
+        }
+        clear_divisor_remap(remapped);
         break;
     }
     case Op::Dispatch: {
